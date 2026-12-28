@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 const STORAGE_KEY = "writestack-academy-progress";
+const PROGRESS_CHANGE_EVENT = "writestack-academy-progress-change";
 
 type EpisodeProgress = {
   watched: boolean;
@@ -11,111 +12,85 @@ type EpisodeProgress = {
 
 type CourseProgress = Record<string, EpisodeProgress>;
 
-type CompletionStats = {
-  completed: number;
-  total: number;
-};
+// Keeps progress for the visit when localStorage is blocked or full.
+let unsavedProgress: string | null = null;
 
-const loadProgress = (): CourseProgress => {
-  if (typeof window === "undefined") return {};
+const readStoredProgress = (): string => {
+  if (unsavedProgress !== null) return unsavedProgress;
 
   try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (!stored) return {};
-    return JSON.parse(stored) as CourseProgress;
+    return localStorage.getItem(STORAGE_KEY) ?? "{}";
+  } catch {
+    return "{}";
+  }
+};
+
+const getServerProgress = (): string => "{}";
+
+const parseProgress = (stored: string): CourseProgress => {
+  try {
+    const parsed: unknown = JSON.parse(stored);
+    return parsed && typeof parsed === "object"
+      ? (parsed as CourseProgress)
+      : {};
   } catch {
     return {};
   }
 };
 
-const saveProgress = (progress: CourseProgress): void => {
-  if (typeof window === "undefined") return;
+const subscribeToProgress = (onChange: () => void) => {
+  window.addEventListener("storage", onChange);
+  window.addEventListener(PROGRESS_CHANGE_EVENT, onChange);
+  return () => {
+    window.removeEventListener("storage", onChange);
+    window.removeEventListener(PROGRESS_CHANGE_EVENT, onChange);
+  };
+};
+
+const saveWatched = (videoId: string, watched: boolean): void => {
+  const updated = JSON.stringify({
+    ...parseProgress(readStoredProgress()),
+    [videoId]: {
+      watched,
+      watchedAt: watched ? new Date().toISOString() : null,
+    },
+  });
 
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(progress));
+    localStorage.setItem(STORAGE_KEY, updated);
+    unsavedProgress = null;
   } catch {
-    // localStorage might be full or unavailable
+    unsavedProgress = updated;
   }
+  window.dispatchEvent(new Event(PROGRESS_CHANGE_EVENT));
 };
 
 export const useProgress = () => {
-  const [progress, setProgress] = useState<CourseProgress>({});
-  const [isLoaded, setIsLoaded] = useState(false);
-
-  // Load from localStorage on mount (SSR-safe)
-  useEffect(() => {
-    setProgress(loadProgress());
-    setIsLoaded(true);
-  }, []);
-
-  const markAsWatched = useCallback((videoId: string) => {
-    setProgress((prev) => {
-      const updated: CourseProgress = {
-        ...prev,
-        [videoId]: {
-          watched: true,
-          watchedAt: new Date().toISOString(),
-        },
-      };
-      saveProgress(updated);
-      return updated;
-    });
-  }, []);
-
-  const markAsUnwatched = useCallback((videoId: string) => {
-    setProgress((prev) => {
-      const updated: CourseProgress = {
-        ...prev,
-        [videoId]: {
-          watched: false,
-          watchedAt: null,
-        },
-      };
-      saveProgress(updated);
-      return updated;
-    });
-  }, []);
-
-  const toggleWatched = useCallback((videoId: string) => {
-    setProgress((prev) => {
-      const current = prev[videoId];
-      const isCurrentlyWatched = current?.watched ?? false;
-      const updated: CourseProgress = {
-        ...prev,
-        [videoId]: {
-          watched: !isCurrentlyWatched,
-          watchedAt: !isCurrentlyWatched ? new Date().toISOString() : null,
-        },
-      };
-      saveProgress(updated);
-      return updated;
-    });
-  }, []);
+  const storedProgress = useSyncExternalStore(
+    subscribeToProgress,
+    readStoredProgress,
+    getServerProgress
+  );
+  const progress = useMemo(
+    () => parseProgress(storedProgress),
+    [storedProgress]
+  );
 
   const isWatched = useCallback(
-    (videoId: string): boolean => {
-      return progress[videoId]?.watched ?? false;
-    },
+    (videoId: string): boolean => progress[videoId]?.watched ?? false,
     [progress]
   );
 
-  const getCompletionStats = useCallback(
-    (videoIds: string[]): CompletionStats => {
-      const completed = videoIds.filter(
-        (id) => progress[id]?.watched
-      ).length;
-      return { completed, total: videoIds.length };
+  const markAsWatched = useCallback((videoId: string) => {
+    saveWatched(videoId, true);
+  }, []);
+
+  const toggleWatched = useCallback(
+    (videoId: string) => {
+      saveWatched(videoId, !isWatched(videoId));
     },
-    [progress]
+    [isWatched]
   );
 
-  return {
-    progress,
-    isLoaded,
-    markAsWatched,
-    markAsUnwatched,
-    toggleWatched,
-    isWatched,
-    getCompletionStats,
-  };
+  return { progress, isWatched, markAsWatched, toggleWatched };
 };
