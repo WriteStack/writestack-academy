@@ -1,16 +1,25 @@
-import type { BookOpen } from "lucide-react";
-
-export type Subcategory = {
-  name: string;
+export type Lesson = {
+  /** Used in the lesson's URL. Keep it stable: the WriteStack app links to it. */
+  slug: string;
+  title: string;
+  summary: string;
+  /** Loom video ID. Also the key for saved watch progress. */
   videoId: string;
-  cta: string;
-  minPlan?: "all" | "standard" | "premium";
+  durationSeconds: number;
+  /** Page in the WriteStack app where the lesson's feature lives. */
+  appPath: string;
 };
 
-export type NavigationSection = {
+export type AcademySection = {
   id: string;
   title: string;
-  icon: typeof BookOpen;
-  welcomeVideoId?: string;
-  subcategories?: Subcategory[];
+  subtitle: string;
+  lessons: Lesson[];
+};
+
+export type NumberedLesson = Lesson & {
+  /** 1-based position across the whole Academy. */
+  number: number;
+  sectionId: string;
+  sectionTitle: string;
 };

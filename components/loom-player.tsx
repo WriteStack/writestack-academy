@@ -1,109 +1,136 @@
 "use client";
 
-import { useEffect, useRef, useCallback } from "react";
-import { Play } from "lucide-react";
+import { useEffect, useRef } from "react";
 
 type LoomPlayerProps = {
   videoId: string;
   title: string;
-  onProgressReached90?: (videoId: string) => void;
+  onNearlyFinished: (videoId: string) => void;
 };
 
-const LOOM_CONTEXT = "player.js";
-const AUTO_MARK_THRESHOLD = 0.9;
+type PlayerMessage = {
+  context?: string;
+  event?: string;
+  value?: { seconds?: number; duration?: number };
+};
+
+const LOOM_ORIGIN = "https://www.loom.com";
+const PLAYER_CONTEXT = "player.js";
+const NEARLY_FINISHED_RATIO = 0.9;
+const EMBED_PARAMS = new URLSearchParams({
+  autoplay: "1",
+  hideEmbedTopBar: "true",
+  hide_owner: "true",
+  hide_share: "true",
+  hide_title: "true",
+}).toString();
+
+/** Loom follows the player.js protocol, which sends messages as JSON strings. */
+const parsePlayerMessage = (data: unknown): PlayerMessage | null => {
+  if (typeof data !== "string") return null;
+
+  try {
+    const message = JSON.parse(data) as PlayerMessage | null;
+    return message?.context === PLAYER_CONTEXT ? message : null;
+  } catch {
+    return null;
+  }
+};
+
+const isNearlyFinished = ({ event, value }: PlayerMessage): boolean => {
+  if (event === "ended") return true;
+  if (event !== "timeupdate" || !value?.seconds || !value.duration) {
+    return false;
+  }
+  return value.seconds / value.duration >= NEARLY_FINISHED_RATIO;
+};
 
 export const LoomPlayer = ({
   videoId,
   title,
-  onProgressReached90,
+  onNearlyFinished,
 }: LoomPlayerProps) => {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const hasTriggered90Ref = useRef(false);
-
-  // Reset the 90% trigger when videoId changes
-  useEffect(() => {
-    hasTriggered90Ref.current = false;
-  }, [videoId]);
-
-  const subscribeToEvents = useCallback(() => {
-    const iframe = iframeRef.current;
-    if (!iframe?.contentWindow) return;
-
-    const events = ["timeupdate", "ended"];
-    events.forEach((event) => {
-      iframe.contentWindow?.postMessage(
-        { method: "addEventListener", value: event, context: LOOM_CONTEXT },
-        "*"
-      );
-    });
-  }, []);
 
   useEffect(() => {
+    let hasReported = false;
+
     const handleMessage = (event: MessageEvent) => {
-      if (!event.data || event.data.context !== LOOM_CONTEXT) return;
+      const playerWindow = iframeRef.current?.contentWindow;
+      if (!playerWindow || event.source !== playerWindow) return;
+      if (event.origin !== LOOM_ORIGIN) return;
 
-      const { event: eventName, data } = event.data;
+      const message = parsePlayerMessage(event.data);
+      if (!message) return;
 
-      if (eventName === "ready") {
-        subscribeToEvents();
+      if (message.event === "ready") {
+        ["timeupdate", "ended"].forEach((eventName) => {
+          playerWindow.postMessage(
+            JSON.stringify({
+              context: PLAYER_CONTEXT,
+              method: "addEventListener",
+              value: eventName,
+              listener: eventName,
+            }),
+            LOOM_ORIGIN
+          );
+        });
         return;
       }
 
-      if (eventName === "timeupdate" && data) {
-        const { seconds, duration } = data as {
-          seconds: number;
-          duration: number;
-        };
-
-        if (
-          duration > 0 &&
-          seconds / duration >= AUTO_MARK_THRESHOLD &&
-          !hasTriggered90Ref.current
-        ) {
-          hasTriggered90Ref.current = true;
-          onProgressReached90?.(videoId);
-        }
-      }
-
-      if (eventName === "ended" && !hasTriggered90Ref.current) {
-        hasTriggered90Ref.current = true;
-        onProgressReached90?.(videoId);
-      }
+      if (hasReported || !isNearlyFinished(message)) return;
+      hasReported = true;
+      onNearlyFinished(videoId);
     };
 
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [videoId, onProgressReached90, subscribeToEvents]);
+  }, [videoId, onNearlyFinished]);
 
-  if (!videoId) {
-    return (
-      <div className="relative w-full max-w-3xl bg-muted rounded-lg overflow-hidden" style={{ aspectRatio: "1 / 0.6486161251504213" }}>
-        <div className="absolute inset-0 flex items-center justify-center bg-muted">
-          <div className="text-center">
-            <Play className="h-12 w-12 text-muted-foreground mx-auto mb-2" />
-            <p className="text-sm text-muted-foreground">
-              Video ID not set. Add video ID to display Loom embed.
-            </p>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  // Loom takes keyboard focus once after it loads, which would stop Esc and Tab
+  // from reaching the dialog. Later moves into the player are the viewer's own.
+  useEffect(() => {
+    let lastFocused = document.activeElement;
+    let hasRestored = false;
 
+    const handleFocusOut = ({ target }: FocusEvent) => {
+      if (target instanceof HTMLElement && target !== iframeRef.current) {
+        lastFocused = target;
+      }
+    };
+
+    const handleWindowBlur = () => {
+      if (hasRestored || document.activeElement !== iframeRef.current) return;
+      hasRestored = true;
+      window.setTimeout(() => {
+        if (lastFocused instanceof HTMLElement) {
+          lastFocused.focus({ preventScroll: true });
+        }
+      });
+    };
+
+    document.addEventListener("focusout", handleFocusOut);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      document.removeEventListener("focusout", handleFocusOut);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [videoId]);
+
+  // When the player is at least 600px wide, Loom puts a 56px reaction bar under
+  // the video. The padding makes room for it, so the video keeps its full width.
   return (
-    <div
-      className="relative w-full max-w-3xl bg-muted rounded-lg overflow-hidden"
-      style={{ aspectRatio: "1 / 0.6486161251504213" }}
-    >
-      <iframe
-        ref={iframeRef}
-        src={`https://www.loom.com/embed/${videoId}`}
-        className="absolute top-0 left-0 w-full h-full border-0"
-        allowFullScreen
-        frameBorder="0"
-        title={title}
-        onLoad={subscribeToEvents}
-      />
+    <div className="@container w-full shrink-0">
+      <div className="relative box-content aspect-video overflow-hidden rounded-lg bg-black @min-[600px]:pb-14">
+        <iframe
+          key={videoId}
+          ref={iframeRef}
+          src={`${LOOM_ORIGIN}/embed/${videoId}?${EMBED_PARAMS}`}
+          className="absolute inset-0 h-full w-full border-0"
+          allow="autoplay; fullscreen; picture-in-picture"
+          title={title}
+        />
+      </div>
     </div>
   );
 };
